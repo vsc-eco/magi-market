@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"encoding/binary"
 	"magi_market/sdk"
 	"math/big"
@@ -972,6 +973,13 @@ func isPaymentTokenAllowedCheck(token string) bool {
 	return getStringState(paymentTokenKey(token)) == "1"
 }
 
+// paymentTokenEverWhitelisted reports whether token was ever added as a
+// payment token (its key is "1" while allowed and "0" after removal; it is
+// only absent for a token never added). See EmergencyWithdraw.
+func paymentTokenEverWhitelisted(token string) bool {
+	return getStringState(paymentTokenKey(token)) != ""
+}
+
 func setPaymentTokenAllowed(token string, allowed bool) {
 	if allowed {
 		setStringState(paymentTokenKey(token), "1")
@@ -1208,6 +1216,7 @@ func tokenBalanceOfWithDecoder(tokenContract, account, decoder string) *big.Int 
 // ===================================
 
 func nftSafeTransferFrom(nftContract, from, to, tokenId string, amount uint64) {
+	requireCallerActiveFor(from)
 	payload := `{"from":"` + from + `","to":"` + to + `","id":"` + tokenId + `","amount":` + strconv.FormatUint(amount, 10) + `,"data":""}`
 	result := sdk.ContractCallSimple(nftContract, "safeTransferFrom", payload)
 	if result == nil {
@@ -1338,7 +1347,12 @@ func escrowIn(paymentToken, payer string, requested *big.Int) *big.Int {
 	// the before/after balance-read pair is pure overhead; skip it and trust
 	// the amount. Keep the delta for utxo (deduct_fee) and auto/unset tokens
 	// where the received amount can legitimately differ from `requested`.
-	if native || decoder == decoderMagiToken {
+	// MARKET-ESCROWIN-DECODER-TRUST-1 (row 117): only NATIVE HIVE/HBD keep the
+	// shortcut (the ledger moves exactly `requested` or aborts). A token bound
+	// to the magi_token decoder is still a contract the owner registered, and
+	// a fee-on-transfer one would over-credit escrow (per-token insolvency), so
+	// every non-native token books the measured delta.
+	if native {
 		tokenTransferFromBig(paymentToken, payer, contractAddr, requested)
 		return new(big.Int).Set(requested)
 	}
@@ -1498,7 +1512,30 @@ func clearPendingOwner() {
 // itself is always the recipient of an escrow draw, so the explicit `to`
 // argument is unused on the native path; we still assert `from == msg.caller`
 // so the semantics match the magi_token path (caller pays).
+// requireCallerActiveFor (NEW-GW-3 contract sibling, 11.3b): when a pull
+// takes assets FROM the caller's own account, the caller must have signed
+// with ACTIVE authority. A posting-only call (required_auths empty, caller in
+// required_posting_auths) passes the node's caller check, so without this a
+// dApp holding a user's POSTING key could make that user buy, offer or bid
+// with the escrow allowances they granted the market. A nested call (caller
+// "contract:...") is governed by the contract that made it. Mirrors the BTC
+// mapping's checkAuth (env.Sender.RequiredAuths contains env.Caller).
+func requireCallerActiveFor(from string) {
+	env := sdk.GetEnv()
+	caller := string(env.Caller)
+	if from != caller || strings.HasPrefix(caller, "contract:") {
+		return
+	}
+	for _, a := range env.Sender.RequiredAuths {
+		if string(a) == caller {
+			return
+		}
+	}
+	sdk.Abort("active authority required to move the caller's assets (posting authority cannot move funds)")
+}
+
 func tokenTransferFromBig(tokenContract, from, to string, amount *big.Int) {
+	requireCallerActiveFor(from)
 	if isNativeAsset(tokenContract) {
 		caller := sdk.GetEnvKey("msg.caller")
 		if caller == nil || *caller != from {
