@@ -87,7 +87,7 @@ go.work:
 	      echo "  make setup VSC_NODE=/abs/path/to/go-vsc-node"; exit 1; }; \
 	  fi; \
 	fi; \
-	printf 'go 1.24.0\n\nuse .\n\nreplace vsc-node => %s\n' "$$node" > $@; \
+	printf 'go 1.25.0\n\nuse .\n\nreplace vsc-node => %s\n' "$$node" > $@; \
 	echo "wrote go.work -> vsc-node = $$node"
 
 # Fail fast with actionable guidance rather than a bare "command not found"

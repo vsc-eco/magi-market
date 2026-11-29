@@ -352,17 +352,20 @@ func TestEmergencyWithdrawWhitelistedTokenBlocked(t *testing.T) {
 // remains for. We use a token never registered on the whitelist (the asset
 // token mock from InitAssetToken) and seed the contract with a balance to
 // drain.
-func TestEmergencyWithdrawNonWhitelistedTokenAllowed(t *testing.T) {
+// MARKET-ESCROW-DRAIN-DELIST-1 (audit 2026-11): "remove it from the whitelist
+// first so it qualifies as dust" WAS the drain (pause -> removePaymentToken ->
+// emergencyWithdraw took every open escrow in the token). A token that was
+// ever a payment token may back live escrows, so it is refused even after
+// removal; only a token the market never accepted is rescuable here.
+func TestEmergencyWithdrawRemovedPaymentTokenRefused(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 	InitAssetToken(t, ct)
-	// Asset token is whitelisted by SeedTestPaymentTokens — remove it
-	// first so it qualifies as "dust" for emergency withdraw.
 	CallMarket(t, ct, "removePaymentToken", []byte(`{"token":"`+AssetTokenID+`"}`), nil, ownerAddress, "", true, gas, "")
 	MintAsset(t, ct, MarketContractAddress, 1000)
 	CallMarket(t, ct, "pause", nil, nil, ownerAddress, "", true, gas, "")
 	withdrawPayload := fmt.Sprintf(`{"tokenType":"token","contract":"%s","tokenId":"","amount":"1000","to":"hive:rescue"}`, AssetTokenID)
-	CallMarket(t, ct, "emergencyWithdraw", []byte(withdrawPayload), nil, ownerAddress, "", true, gas, "")
+	CallMarket(t, ct, "emergencyWithdraw", []byte(withdrawPayload), nil, ownerAddress, "", false, gas, "ever a payment token")
 }
 
 func TestEmergencyWithdrawNotPaused(t *testing.T) {

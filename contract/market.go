@@ -1187,6 +1187,19 @@ func EmergencyWithdraw(payload *string) *string {
 		if isPaymentTokenAllowedCheck(p.Contract) {
 			sdk.Abort("Cannot emergency-withdraw an active payment token; remove it from the whitelist first")
 		}
+		// MARKET-ESCROW-DRAIN-DELIST-1 (HIGH, executed PoC): pause ->
+		// removePaymentToken(T) -> emergencyWithdraw(T, everything) drained
+		// every open offer / bid / swap / rental / mint-spot escrow in T. A
+		// token that was EVER whitelisted may back live escrows, whatever the
+		// whitelist says now; removePaymentToken writes "0" rather than
+		// deleting the key, so "ever whitelisted" is simply a non-empty key
+		// (this also covers a token removed before this rule existed). Those
+		// funds leave only through the cancel / refund paths, which stay
+		// callable while paused. Only a token the market never accepted
+		// (true dust sent by mistake) is recoverable here.
+		if paymentTokenEverWhitelisted(p.Contract) {
+			sdk.Abort("Cannot emergency-withdraw a token that was ever a payment token: it may back open escrows; use the cancel/refund paths")
+		}
 		tokenTransferBig(p.Contract, p.To, parseMoney(p.Amount))
 	} else {
 		sdk.Abort("Token type must be 'nft' or 'token'")
