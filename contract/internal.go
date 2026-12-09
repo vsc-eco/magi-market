@@ -39,12 +39,20 @@ func safeMul(a, b uint64) uint64 {
 // Environment Helpers
 // ===================================
 
+// getCaller is the market's single caller chokepoint, and it requires ACTIVE
+// authority.
+//
+// msg.caller says WHO is calling, never WITH WHICH KEY: since go-vsc-node
+// f351a775 (2025-10-08) the node fills it in from required_posting_auths when
+// no active auth is present, so a posting-only call — signed with the key users
+// hand to every dApp and bot — used to pass straight through here. Gating this
+// one function covers every state-changing entrypoint at once, and makes the
+// default fail-closed for entrypoints added later.
+//
+// Read-only entrypoints (getListing, getAuction, getInfo, isPaused, ...) do not
+// route through getCaller or getOwner, so none of them is affected.
 func getCaller() string {
-	caller := sdk.GetEnvKey("msg.caller")
-	if caller == nil {
-		sdk.Abort("Caller required")
-	}
-	return *caller
+	return sdk.RequireActiveCaller()
 }
 
 func getContractId() string {

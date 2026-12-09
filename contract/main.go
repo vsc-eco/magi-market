@@ -39,7 +39,10 @@ func getOwner() (string, bool) {
 	if *i == "" {
 		return "", false
 	}
-	caller := sdk.GetEnvKey("msg.caller")
+	// sdk.ActiveCaller, not RequireActiveCaller: this returns (owner, false)
+	// when there is no caller at all, which the ownership reads rely on. A
+	// posting-only caller still aborts, which is the point.
+	caller := sdk.ActiveCaller()
 	if caller == nil {
 		return *i, false
 	}
