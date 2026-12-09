@@ -8401,6 +8401,11 @@ func tinyjsonTkEncodeTokenListingResponse(out *jwriter.Writer, in TokenListingRe
 		out.RawString(prefix)
 		out.Uint64(uint64(in.FeeBps))
 	}
+	{
+		const prefix string = ",\"decimals\":"
+		out.RawString(prefix)
+		out.Uint64(uint64(in.Decimals))
+	}
 	out.RawByte('}')
 }
 

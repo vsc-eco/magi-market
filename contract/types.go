@@ -258,6 +258,12 @@ type TokenListingResponse struct {
 	ExpirationBlock uint64 `json:"expirationBlock"`
 	StartBlock      uint64 `json:"startBlock"`
 	FeeBps          uint64 `json:"feeBps"`
+	// Decimals is what makes pricePerUnit readable: it is the price of ONE
+	// WHOLE token, and this says how many of the token's smallest units that
+	// is. Without it a client cannot convert a buy amount into a cost.
+	// Listings created before this existed report 0, which is also exactly
+	// the scale their stored price was charged at.
+	Decimals uint64 `json:"decimals"`
 }
 
 type OfferResponse struct {
@@ -718,6 +724,18 @@ type BundleItem struct {
 // `entries/BucketChunk + BucketChunk` slots instead of all of them, and the
 // cap can be set by what the STATE should sensibly hold rather than by what a
 // single draw can afford to scan.
+// MaxAntiSnipeBlocks caps setAntiSnipeBlocks (audit item 4, 12-08 report).
+// Unbounded, a value like 1e12 pushed every auction that received a bid about
+// 1e12 blocks into the future; setting the value back did not undo it, and
+// settle, cancel and emergencyWithdraw all refused, so the bid and the NFT were
+// locked for good. 1200 blocks is ~1 hour at 3s blocks.
+const MaxAntiSnipeBlocks = 1200
+
+// MaxAntiSnipeTotalExtension caps how far anti-snipe may push an auction past
+// the end it was CREATED with, however many late bids arrive: 1 day at 3s
+// blocks. The per-bid cap alone is not enough — bids are unlimited.
+const MaxAntiSnipeTotalExtension = 28800
+
 const MaxBucketEntries = 512
 
 // MaxEntriesPerCall caps how many entries ONE listBucket or addToBucket call
