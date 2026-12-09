@@ -9,31 +9,32 @@ import (
 
 // ===================================
 // 1209 audit, item 6 — a seller cannot pull the advertised rare and leave the
-// bucket selling the old odds.
+// bucket selling the old odds, and nobody pays for the discovery.
 // ===================================
 //
 // The market never takes custody of bucket stock: the seller keeps it and
-// grants an approval. So a seller CAN move a listed token away after listing,
-// and until this fix the bucket carried on selling. The published entry table
-// is exactly what a buyer computes their odds from, so once the advertised
-// rare is gone that table is a lie and every later buyer is quoted odds that
-// no longer exist.
+// grants an approval. So a seller CAN move a listed token away after listing.
+// The published entry table is exactly what a buyer computes their odds from,
+// so once the advertised rare is gone that table is a lie.
 //
-// The fix closes the bucket on the first draw that lands on a dead entry. It
-// cannot be an abort: an abort reverts every state write in the call, the
-// close included, so the bucket would stay open and the next buyer would hit
-// the same dead entry. The purchase in flight therefore still completes from
-// the live entries — the buyer has paid for a draw and gets one — and nobody
-// buys into the stale table after them.
+// The contract used to drop the dead entry, redraw and deliver something else.
+// The buyer went home with a card, but they had paid full price for odds the
+// bucket no longer had. Now the purchase is CANCELLED: no payment, no
+// delivery, and the bucket is closed so nobody after them is sold the same
+// stale table.
+//
+// The cancel is NOT an abort. An abort reverts every state write in the call,
+// so it would revert the close too — and then the next buyer walks into the
+// same dead entry, and the one after that, each losing RC. Returning normally
+// without touching the payment path is what makes both halves hold at once:
+// the buyer is charged nothing AND the bucket really closes.
 
-// TestFix1209_DeadEntryClosesTheBucket is the headline case: listed stock is
-// pulled, the buyer in flight is still served, and the bucket is shut with
-// live units still in it.
+// TestFix1209_DeadEntryCancelsAndClosesTheBucket is the headline case.
 //
 // The pulled entry carries the dominant weight so one draw lands on it: the
 // point under test is what happens WHEN a draw finds a dead entry, not how
 // long it takes to find one.
-func TestFix1209_DeadEntryClosesTheBucket(t *testing.T) {
+func TestFix1209_DeadEntryCancelsAndClosesTheBucket(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 
@@ -57,32 +58,37 @@ func TestFix1209_DeadEntryClosesTheBucket(t *testing.T) {
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, seller, "pulled"), "stock is gone")
 
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	payBefore := QueryTokenBalance(t, ct, buyer)
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
 
-	// The buyer paid for a draw, so the buyer gets one — from what is live.
-	AssertEventEmitted(t, logs, "bucket_entry_dropped")
-	assert.Equal(t, uint64(1), QueryNftBalance(t, ct, buyer, "stays"), "delivered from the live entry")
+	// THE FIX, half one: the honest buyer keeps their money.
+	assert.Contains(t, res.Ret, `"success":false`, "the purchase was cancelled")
+	assert.Equal(t, payBefore, QueryTokenBalance(t, ct, buyer),
+		"an honest buyer pays nothing to discover the seller pulled the stock")
+	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, "stays"), "and receives nothing")
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, "pulled"),
 		"a unit the seller no longer holds is never delivered")
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_purchase"), "no purchase to report")
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_draw"), "and no draw was delivered")
 
-	// THE FIX: the close is on the record, and it is not a sell-out — four
-	// live units are still in the bucket.
-	AssertEventContains(t, logs, "bucket_purchase", `"unitsLeft":4`)
+	// THE FIX, half two: the close survives, because this is not an abort.
+	AssertEventEmitted(t, logs, "bucket_entry_dropped")
 	AssertEventEmitted(t, logs, "bucket_delisted")
 	assert.Empty(t, FindEventsInLogs(logs, "bucket_sold_out"),
 		"closed by the dead entry, not by selling out")
 
-	// So nobody buys into the stale odds after them.
+	// So the next buyer is refused outright rather than losing RC to the same
+	// dead entry — which is exactly what an abort-based fix could not give.
 	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, next, "", false, gas, "Bucket not active")
-	assert.Equal(t, uint64(4), QueryNftBalance(t, ct, seller, "stays"),
-		"the seller keeps the unsold units — custody never moved")
+	assert.Equal(t, uint64(5), QueryNftBalance(t, ct, seller, "stays"),
+		"the seller keeps every unit — custody never moved")
 }
 
-// TestFix1209_RevokedApprovalAlsoClosesTheBucket covers the other way an entry
+// TestFix1209_RevokedApprovalAlsoCancelsAndCloses covers the other way an entry
 // dies. Pulling the token is one route; revoking the market's approval while
 // still holding it is the other, and it is the cheaper attack — the seller
-// keeps the asset.
-func TestFix1209_RevokedApprovalAlsoClosesTheBucket(t *testing.T) {
+// keeps the asset. It must land on the same cancel-and-close path.
+func TestFix1209_RevokedApprovalAlsoCancelsAndCloses(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 
@@ -99,39 +105,32 @@ func TestFix1209_RevokedApprovalAlsoClosesTheBucket(t *testing.T) {
 	revoke := fmt.Sprintf(`{"operator":"%s","approved":false}`, MarketContractAddress)
 	CallNft(t, ct, "setApprovalForAll", []byte(revoke), nil, seller, true, gas, "")
 
-	// Every entry is now dead, so the draw prunes the only one, finds the stack
-	// at zero and reverts the whole purchase — the close included. That is
-	// correct and it is still fail-closed: the buyer pays nothing, and the next
-	// buyer hits exactly the same wall, so nothing is ever sold from a bucket
-	// whose stock the seller has locked away.
-	//
-	// The abort says "sold out" rather than naming the revoked approval. That
-	// is the pre-existing message for a stack pruned to empty (see
-	// TestBucketMaxStaleRetriesBoundsPruning) and it is pinned here because the
-	// revert also discards the bucket_entry_dropped event, so this string is
-	// the only thing the buyer gets.
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	before := QueryTokenBalance(t, ct, buyer)
-	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, gas,
-		"Bucket stack is sold out")
-	assert.Equal(t, before, QueryTokenBalance(t, ct, buyer),
-		"an undeliverable purchase costs nothing but RC")
-	assert.Equal(t, uint64(5), QueryNftBalance(t, ct, seller, "only"),
-		"custody never moved")
+	payBefore := QueryTokenBalance(t, ct, buyer)
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
 
-	// The revert left the bucket open — and that is harmless, because the wall
-	// is the stock, not the flag: a second buyer gets the same refusal.
-	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, "hive:revokebuyer2", "", false, gas,
-		"Bucket stack is sold out")
+	assert.Contains(t, res.Ret, `"success":false`, "cancelled")
+	assert.Equal(t, payBefore, QueryTokenBalance(t, ct, buyer), "charged nothing")
+	assert.Equal(t, uint64(5), QueryNftBalance(t, ct, seller, "only"), "custody never moved")
+	AssertEventContains(t, logs, "bucket_entry_dropped", "approval revoked")
+	AssertEventEmitted(t, logs, "bucket_delisted")
+
+	// Closed — the seller does not get to keep a live listing they have made
+	// undeliverable.
+	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, gas, "Bucket not active")
 }
 
-// TestFix1209_PartialMoveDoesNotCloseTheBucket pins the line the fix draws. A
-// seller who moves SOME units of a multi-unit entry leaves it deliverable, and
-// the contract shrinks the entry to what is genuinely backed — so the
-// published odds stay true to the contents and the bucket must stay open.
-// Closing here would let anyone grief a bucket by buying a common off the
-// seller on another venue.
-func TestFix1209_PartialMoveDoesNotCloseTheBucket(t *testing.T) {
+// TestFix1209_PartialMoveDoesNotCancel pins the line the fix draws. A seller
+// who moves SOME units of a multi-unit entry leaves it deliverable, and the
+// contract shrinks it to what is genuinely backed — so the published odds stay
+// true to the contents and the sale must go through.
+//
+// Cancelling here would be the wrong trade: it would hand anyone a way to
+// grief a bucket by buying one common off the seller on another venue, and it
+// would deny a buyer the card the seller can still deliver. A one-unit entry —
+// which is what a rare is — can only ever go fully dead, so the rug-pull always
+// lands on the cancel path above.
+func TestFix1209_PartialMoveDoesNotCancel(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 
@@ -149,14 +148,73 @@ func TestFix1209_PartialMoveDoesNotCloseTheBucket(t *testing.T) {
 	CallNft(t, ct, "safeTransferFrom", []byte(away), nil, seller, true, gas, "")
 
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	assert.Contains(t, res.Ret, `"success":true`, "a shrunk entry is still a sale")
 	assert.Empty(t, FindEventsInLogs(logs, "bucket_entry_dropped"),
 		"a partially-moved entry is shrunk, not dropped")
-	assert.Empty(t, FindEventsInLogs(logs, "bucket_delisted"),
-		"and the bucket stays open")
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_delisted"), "and the bucket stays open")
 	assert.Equal(t, uint64(1), QueryNftBalance(t, ct, buyer, "many"), "still delivers")
 
 	// Still sellable.
 	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
 	assert.Equal(t, uint64(2), QueryNftBalance(t, ct, buyer, "many"))
+}
+
+// TestFix1209_CancelledPackSellsNothingAtAll guards the money path on a
+// MULTI-draw purchase. A pack draws several times, so the dead entry can be
+// found on draw four with three cards already picked in memory. Nothing of
+// that may reach the chain: no partial delivery, no partial charge, and the
+// unit counters must be left exactly as they were.
+func TestFix1209_CancelledPackSellsNothingAtAll(t *testing.T) {
+	ct := SetupContractTest()
+	InitFullSetup(t, ct)
+
+	seller := ownerAddress
+	buyer := "hive:packcancelbuyer"
+	probe := "hive:packprobe"
+
+	// One dominant dead entry plus plenty of live stock, so a five-draw pack
+	// picks live cards before it trips over the dead one.
+	MintNft(t, ct, seller, "pulled", 40, 100)
+	MintNft(t, ct, seller, "live1", 30, 100)
+	MintNft(t, ct, seller, "live2", 30, 100)
+	ApproveNftForMarket(t, ct, seller)
+	MintAndApproveToken(t, ct, buyer, 100000)
+	MintAndApproveToken(t, ct, probe, 100000)
+
+	listPayload := fmt.Sprintf(
+		`{"nftContract":"%s","entries":%s,"paymentToken":"%s","pricePerDraw":"0","pricePerPack":"5000","packDraws":[5],"expirationBlock":0}`,
+		NftContractID,
+		bucketEntriesJSON([][2]string{{"pulled", "40"}, {"live1", "30"}, {"live2", "30"}}),
+		TokenID)
+	listRes, _, _ := CallMarket(t, ct, "listBucket", []byte(listPayload), nil, seller, "", true, gas, "")
+	id := ParseCreated(listRes).Id
+
+	away := fmt.Sprintf(`{"from":"%s","to":"hive:elsewhere","id":"pulled","amount":40,"data":""}`, seller)
+	CallNft(t, ct, "safeTransferFrom", []byte(away), nil, seller, true, gas, "")
+
+	pack := fmt.Sprintf(`{"bucketId":%d,"mode":"pack","quantity":1,"maxTotalPrice":""}`, id)
+	payBefore := QueryTokenBalance(t, ct, buyer)
+	sellerPayBefore := QueryTokenBalance(t, ct, seller)
+	feeBefore := QueryTokenBalance(t, ct, feeRecipientAddress)
+
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, buyer, "", true, gas, "")
+	assert.Contains(t, res.Ret, `"success":false`, "cancelled mid-pack")
+
+	// Not one unit, not one satoshi of it landed.
+	assert.Equal(t, payBefore, QueryTokenBalance(t, ct, buyer), "buyer charged nothing")
+	assert.Equal(t, sellerPayBefore, QueryTokenBalance(t, ct, seller), "seller paid nothing")
+	assert.Equal(t, feeBefore, QueryTokenBalance(t, ct, feeRecipientAddress), "no fee taken")
+	assert.Equal(t, uint64(0), QueryTokenBalance(t, ct, MarketContractAddress), "no escrow residual")
+	for _, tid := range []string{"pulled", "live1", "live2"} {
+		assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, tid),
+			"no card from a cancelled pack: "+tid)
+	}
+	assert.Equal(t, uint64(30), QueryNftBalance(t, ct, seller, "live1"), "live stock untouched")
+	assert.Equal(t, uint64(30), QueryNftBalance(t, ct, seller, "live2"), "live stock untouched")
+	AssertEventEmitted(t, logs, "bucket_delisted")
+
+	// The in-memory draw table was NOT flushed, so the counters still describe
+	// the bucket as it was. The close is the only write that survived.
+	CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, probe, "", false, gas, "Bucket not active")
 }
