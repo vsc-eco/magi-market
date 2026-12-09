@@ -1262,6 +1262,10 @@ func SetAntiSnipeBlocks(payload *string) *string {
 		sdk.Abort("Invalid payload")
 	}
 
+	if p.AntiSnipeBlocks > MaxAntiSnipeBlocks {
+		sdk.Abort("Anti-snipe blocks must be <= 1200")
+	}
+
 	setAntiSnipeBlocksState(p.AntiSnipeBlocks)
 	return jsonResponse(&SuccessResponse{Success: true})
 }

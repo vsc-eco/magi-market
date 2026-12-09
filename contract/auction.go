@@ -109,6 +109,10 @@ func CreateAuction(payload *string) *string {
 	setAuctionMoney(id, "ep", endP)
 	setAuctionUint64(id, "sb", p.StartBlock)
 	setAuctionUint64(id, "eb", p.EndBlock)
+	// "oe" is the end this auction was CREATED with. "eb" moves when anti-snipe
+	// extends; the total extension is measured against "oe" so unlimited late
+	// bids cannot walk the end out indefinitely.
+	setAuctionUint64(id, "oe", p.EndBlock)
 	setAuctionField(id, "act", "1")
 	setAuctionField(id, "stl", "0")
 	setAuctionUint64(id, "fb", currentFeeBps)
@@ -253,13 +257,32 @@ func PlaceBid(payload *string) *string {
 			tokenTransferBig(paymentToken, prevHighBidder, prevHighBid)
 		}
 
-		// Anti-snipe: extend endBlock if bid is placed near the end
+		// Anti-snipe: extend endBlock if bid is placed near the end.
+		//
+		// Two caps, both needed (audit item 4). The stored value is clamped on
+		// READ as well as at the setter, so an out-of-range value written
+		// before this fix cannot still lock an auction. And the end may never
+		// move more than MaxAntiSnipeTotalExtension past the end the auction
+		// was created with, because the number of late bids is unbounded.
 		antiSnipeBlocks := getAntiSnipeBlocks()
+		if antiSnipeBlocks > MaxAntiSnipeBlocks {
+			antiSnipeBlocks = MaxAntiSnipeBlocks
+		}
 		if antiSnipeBlocks > 0 {
 			remaining := endBlock - currentBlock
 			if remaining < antiSnipeBlocks {
 				newEndBlock := currentBlock + antiSnipeBlocks
-				setAuctionUint64(p.AuctionId, "eb", newEndBlock)
+				origEnd := getAuctionUint64(p.AuctionId, "oe")
+				if origEnd == 0 {
+					// Auction created before "oe" existed.
+					origEnd = endBlock
+				}
+				if limit := origEnd + MaxAntiSnipeTotalExtension; newEndBlock > limit {
+					newEndBlock = limit
+				}
+				if newEndBlock > endBlock {
+					setAuctionUint64(p.AuctionId, "eb", newEndBlock)
+				}
 			}
 		}
 
@@ -381,9 +404,14 @@ func SettleAuction(payload *string) *string {
 	tokenId := getAuctionField(p.AuctionId, "ti")
 	amount := getAuctionUint64(p.AuctionId, "a")
 	paymentToken := getAuctionField(p.AuctionId, "pt")
-	// Re-validate at settle-time: a payment token removed from the
-	// whitelist post-bid should not continue to mediate the payout.
-	assertPaymentTokenAllowed(paymentToken)
+	// NO whitelist re-check here (audit item 5, 12-08 report). Settle used to
+	// re-validate the payment token, which froze the auction outright once a
+	// token was removed after a bid: settle aborted, cancel refused because the
+	// auction had bids, and emergencyWithdraw refused a token that was ever
+	// whitelisted — so the bid AND the NFT were stuck until the token was put
+	// back. The bid is already escrowed in this token, so paying it out or
+	// refunding it is the only way to return it. The whitelist still gates the
+	// paths that TAKE money: createAuction (above) and placeBid.
 	highBidder := getAuctionField(p.AuctionId, "hb")
 	highBid := getAuctionMoney(p.AuctionId, "ha")
 	contractAddr := getContractAddress()
