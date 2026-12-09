@@ -94,14 +94,6 @@ func drawSeed(base, bucketId, salt uint64) uint64 {
 
 // ---- Draw -------------------------------------------------------------
 
-// MaxStaleRetries bounds how many stale entries one draw will prune before
-// giving up. The seller keeps custody, so entries CAN go stale — they sold or
-// moved the unit elsewhere — and pruning them is the right response. But each
-// prune costs a cross-contract call, so an all-stale bucket of five hundred
-// entries would burn the buyer's entire rcLimit discovering that. Prune a
-// bounded number and refuse, rather than failing expensively.
-const MaxStaleRetries = 12
-
 // bucketDraw is one purchase's working set.
 //
 // Stack counters and chunk sums are read once and kept in memory: a ten-card
@@ -122,8 +114,8 @@ type bucketDraw struct {
 	// actually drawn are ever checked, so this stays small — the old code had to
 	// check every entry in the bucket.
 	ckStack []uint64
-	ckIdx  []uint64
-	ckLive []bool
+	ckIdx   []uint64
+	ckLive  []bool
 }
 
 func newBucketDraw(id uint64) *bucketDraw {
@@ -252,38 +244,38 @@ func (d *bucketDraw) deliverable(stack, idx, amt uint64, tokenId, nc, seller, co
 }
 
 // drawOne picks one unit from a stack, weighted by units remaining, and returns
-// the token id.
-func drawOne(d *bucketDraw, base, bucketId uint64, nc, seller, contractAddr string, operatorApproved bool, stack, salt uint64) string {
-	attempts := d.nSlots[stack]
-	if attempts > MaxStaleRetries {
-		attempts = MaxStaleRetries
-	}
-	for attempt := uint64(0); attempt <= attempts; attempt++ {
-		total := d.stackUnits(stack)
-		if total == 0 {
-			sdk.Abort("Bucket stack is sold out")
-		}
-
-		r := drawSeed(base, bucketId, (salt*(d.nSlots[stack]+1)+attempt)*MaxBucketStacks+stack) % total
-
-		idx, amt, tokenId, found := d.locate(stack, r)
-		if !found {
-			sdk.Abort("Bucket entry table is inconsistent")
-		}
-
-		backed, ok := d.deliverable(stack, idx, amt, tokenId, nc, seller, contractAddr, operatorApproved)
-		if !ok {
-			// Take the whole stale entry out of play so the redraw cannot find
-			// it again, and so later buyers do not pay to rediscover it.
-			d.take(stack, idx, amt, amt, tokenId)
-			continue
-		}
-		d.take(stack, idx, 1, backed, tokenId)
-		return tokenId
+// the token id. ok=false means the draw landed on an entry the seller can no
+// longer deliver, and the caller must cancel the whole purchase.
+//
+// This used to drop such an entry and redraw, up to a bounded number of times,
+// so the buyer still went home with SOMETHING. That quietly charged full price
+// for worse odds than the bucket advertised: the published entry table is
+// exactly what a buyer computes their odds from, and a dropped entry means it
+// was describing stock that had already moved on. Nobody should pay for that
+// draw, so the purchase is cancelled instead (see BuyFromBucket).
+//
+// The salt expression keeps the shape the old attempt-0 pass had, so a draw
+// that was never affected by a stale entry picks exactly the card it always
+// did.
+func drawOne(d *bucketDraw, base, bucketId uint64, nc, seller, contractAddr string, operatorApproved bool, stack, salt uint64) (string, bool) {
+	total := d.stackUnits(stack)
+	if total == 0 {
+		sdk.Abort("Bucket stack is sold out")
 	}
 
-	sdk.Abort("No deliverable entries left in bucket")
-	return ""
+	r := drawSeed(base, bucketId, (salt*(d.nSlots[stack]+1))*MaxBucketStacks+stack) % total
+
+	idx, amt, tokenId, found := d.locate(stack, r)
+	if !found {
+		sdk.Abort("Bucket entry table is inconsistent")
+	}
+
+	backed, ok := d.deliverable(stack, idx, amt, tokenId, nc, seller, contractAddr, operatorApproved)
+	if !ok {
+		return "", false
+	}
+	d.take(stack, idx, 1, backed, tokenId)
+	return tokenId, true
 }
 
 // nftSafeBatchTransferFrom hands over several token ids in ONE cross-contract
@@ -707,7 +699,29 @@ func BuyFromBucket(payload *string) *string {
 	drawn := make([]string, 0, draws)
 	drawnStacks := make([]uint64, 0, draws)
 	for i, stack := range plan {
-		drawn = append(drawn, drawOne(table, base, p.BucketId, nc, seller, contractAddr, operatorApproved, stack, uint64(i)))
+		tokenId, ok := drawOne(table, base, p.BucketId, nc, seller, contractAddr, operatorApproved, stack, uint64(i))
+		if !ok {
+			// CANCEL. The seller has moved listed stock away or revoked the
+			// market's approval, so the entry table this buyer priced their
+			// odds against no longer describes the bucket. Take no payment,
+			// deliver nothing, and close the bucket so the next buyer is not
+			// sold the same stale odds.
+			//
+			// Deliberately NOT an abort. An abort reverts every state write in
+			// the call, the close included, so the bucket would stay open and
+			// the next buyer would walk into exactly the same dead entry.
+			// Returning normally without touching the payment path cancels the
+			// purchase AND makes the close stick.
+			//
+			// The decremented draw table is deliberately NOT flushed: no units
+			// were sold, so the only write that belongs on chain is the close.
+			// `deliverable` has already emitted bucket_entry_dropped naming the
+			// reason, and that event now survives, because nothing reverts.
+			setBucketField(p.BucketId, "act", "0")
+			emitBucketDelisted(p.BucketId, seller)
+			return jsonResponse(&SuccessResponse{Success: false})
+		}
+		drawn = append(drawn, tokenId)
 		drawnStacks = append(drawnStacks, stack)
 	}
 

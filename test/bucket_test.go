@@ -620,11 +620,15 @@ func TestBucketExpires(t *testing.T) {
 	assert.Equal(t, uint64(3), QueryNftBalance(t, ct, seller, "exp"), "unsold units stay with the seller")
 }
 
-// TestBucketPrunesStaleEntryAndStillDelivers is the test the no-escrow design
-// most needs. The market never takes custody, so a seller can move units out
-// from under a listed bucket. A draw that lands on such an entry must drop it,
-// say so, and redraw — one stale entry must not fail the whole purchase.
-func TestBucketPrunesStaleEntryAndStillDelivers(t *testing.T) {
+// TestBucketStaleEntryCancelsAndCloses is the test the no-escrow design most
+// needs. The market never takes custody, so a seller can move units out from
+// under a listed bucket.
+//
+// This used to drop the dead entry, redraw and deliver something else, which
+// charged the buyer full price for odds the bucket no longer had. Now the
+// purchase is CANCELLED — no payment, no delivery — and the bucket is closed
+// so the next buyer is not sold the same stale table.
+func TestBucketStaleEntryCancelsAndCloses(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 
@@ -643,15 +647,26 @@ func TestBucketPrunesStaleEntryAndStillDelivers(t *testing.T) {
 	CallNft(t, ct, "safeTransferFrom", []byte(away), nil, seller, true, gas, "")
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, seller, "gone"), "seller no longer holds it")
 
-	// The purchase still succeeds, delivering from the entry that is left.
+	// The call COMMITS — that is what lets the close stick — but it reports
+	// success:false and moves no money.
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	payBefore := QueryTokenBalance(t, ct, buyer)
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	assert.Contains(t, res.Ret, `"success":false`, "the purchase was cancelled, not completed")
 
-	assert.Equal(t, uint64(1), QueryNftBalance(t, ct, buyer, "stays"), "delivered from the live entry")
+	assert.Equal(t, payBefore, QueryTokenBalance(t, ct, buyer), "the buyer paid nothing but RC")
+	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, "stays"), "and received nothing")
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, "gone"), "never delivers what the seller moved away")
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_purchase"), "no purchase happened")
 
-	// The units did not vanish silently — the drop is on the record.
+	// The units did not vanish silently — the reason is on the record, and it
+	// survives because nothing was reverted.
 	AssertEventEmitted(t, logs, "bucket_entry_dropped")
+	AssertEventEmitted(t, logs, "bucket_delisted")
+
+	// And the bucket is shut, with five live units still in it.
+	assert.Equal(t, uint64(5), QueryNftBalance(t, ct, seller, "stays"), "custody never moved")
+	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, gas, "Bucket not active")
 }
 
 // TestBucketNonOwnerCannotStockSoulbound: soulbound tokens can only be moved by
@@ -967,10 +982,11 @@ func TestBucketWorksWithPerTokenAllowance(t *testing.T) {
 	assert.Equal(t, uint64(1), QueryNftBalance(t, ct, buyer, "al"), "allowance authorises the draw")
 }
 
-// TestBucketAllEntriesStaleAbortsCleanly: pruning covers a bucket that still has
-// something to give. When the seller has emptied it entirely, the purchase must
-// abort — and take nothing with it.
-func TestBucketAllEntriesStaleAbortsCleanly(t *testing.T) {
+// TestBucketAllEntriesStaleCancelsCleanly: when the seller has emptied the
+// bucket entirely, the purchase must take nothing with it. That was an abort
+// while a draw still pruned and retried; it is now a cancel, which keeps the
+// same promise to the buyer AND closes the bucket on the way out.
+func TestBucketAllEntriesStaleCancelsCleanly(t *testing.T) {
 	ct := SetupContractTest()
 	InitFullSetup(t, ct)
 
@@ -989,10 +1005,15 @@ func TestBucketAllEntriesStaleAbortsCleanly(t *testing.T) {
 	CallNft(t, ct, "safeTransferFrom", []byte(away), nil, seller, true, gas, "")
 
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, gas, "")
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
+	assert.Contains(t, res.Ret, `"success":false`, "cancelled, not completed")
 
 	// The buyer was not charged for a draw that could not be delivered.
 	assert.Equal(t, buyerBefore, QueryTokenBalance(t, ct, buyer), "a failed purchase costs nothing but RC")
+	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, "st"), "and received nothing")
+	// And it does not stay listed for the next buyer to pay RC into.
+	AssertEventEmitted(t, logs, "bucket_delisted")
+	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, gas, "Bucket not active")
 }
 
 // TestBucketFeeOnTransferTokenDistributesReceived: with a payment token that
@@ -1418,34 +1439,24 @@ func TestBucketRestockAfterDraws(t *testing.T) {
 	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, late, "", false, gas, "Bucket not active")
 }
 
-// TestBucketPrunesStaleEntryInLaterChunk puts the stale entry BEYOND the first
-// chunk.
-//
-// Pruning decrements `chunks[stack][idx/BucketChunk]`. Every stale-entry test so
-// far used a handful of entries, so that division always yielded chunk 0 and the
-// indexing was never actually exercised. Here the stale entry sits at index 34 —
-// chunk 1 — and carries almost all the bucket's weight, so the draw is
-// overwhelmingly likely to select it and be forced to prune.
-//
-// The second round of draws is the real assertion: if pruning had decremented
-// the wrong chunk's sum, the totals would still look right (they are kept
-// separately) while the chunk sums silently disagreed with the slots, and later
-// draws would misbehave.
-func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
+// TestBucketChunksStayConsistentAcrossManyDraws replaces the chunk half of a
+// test that used to prune a stale entry in chunk 1 and then check the sums.
+// Nothing is pruned any more (a dead entry cancels the purchase outright), but
+// the chunk bookkeeping still has to survive ordinary multi-draw purchases:
+// every draw decrements one slot, its chunk sum, its stack total and the grand
+// total, and a wrong-chunk decrement leaves the totals plausible while the
+// chunk sums rot. That only shows up on a LATER draw, as an "entry table is
+// inconsistent" abort or a short delivery — so the probe is volume.
+func TestBucketChunksStayConsistentAcrossManyDraws(t *testing.T) {
 	ct := SetupContractTest()
 
 	seller := ownerAddress
-	// The seller alone spends ~27k RC here (batch mints, a 24-entry listing, a
-	// 12-entry restock), far past the 10k free tier. The buyers below each stay
-	// inside the free tier, so only the seller needs topping up.
 	FundRc(t, ct, seller, 5_000_000)
 
 	InitFullSetup(t, ct)
 
-	// One buyer per pack: RC is per-account, and two packs over a 36-entry
-	// bucket would exhaust the free tier.
-	firstBuyer := "hive:chunkbuyer1"
-	secondBuyer := "hive:chunkbuyer2"
+	first := "hive:chunkbuyer1"
+	second := "hive:chunkbuyer2"
 
 	// 24 in the listing (the per-call cap) then 12 more, so the bucket spans
 	// two chunks of 32 slots.
@@ -1456,19 +1467,22 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 	secondBatch := make([]string, 0, 11)
 	for i := 24; i < 36; i++ {
 		if i == 34 {
-			continue // index 34 is the stale entry, minted separately
+			continue // index 34 carries the dominant weight, minted separately
 		}
 		secondBatch = append(secondBatch, fmt.Sprintf("ck%02d", i))
 	}
-	const stale = "ck34"
+	const heavy = "ck34"
 
 	MintNftBatch(t, ct, seller, firstBatch, 1, 1)
 	MintNftBatch(t, ct, seller, secondBatch, 1, 1)
-	// Dominant weight, so a draw almost certainly lands on it.
-	MintNft(t, ct, seller, stale, 500, 500)
+	// Dominant weight in CHUNK 1, so almost every draw decrements that chunk's
+	// sum rather than chunk 0's.
+	MintNft(t, ct, seller, heavy, 500, 500)
 	ApproveNftForMarket(t, ct, seller)
-	MintAndApproveToken(t, ct, firstBuyer, 100000)
-	MintAndApproveToken(t, ct, secondBuyer, 100000)
+	MintAndApproveToken(t, ct, first, 100000)
+	MintAndApproveToken(t, ct, second, 100000)
+	FundRc(t, ct, first, 5_000_000)
+	FundRc(t, ct, second, 5_000_000)
 
 	listed := make([][2]string, 0, 24)
 	for _, tid := range firstBatch {
@@ -1483,7 +1497,84 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 	listRes, _, _ := CallMarket(t, ct, "listBucket", []byte(listPayload), nil, seller, "", true, bigGas, "")
 	id := ParseCreated(listRes).Id
 
-	// Append so the stale entry lands at slot 34 — chunk 1, not chunk 0.
+	rest := make([][2]string, 0, 12)
+	for i := 24; i < 36; i++ {
+		if i == 34 {
+			rest = append(rest, [2]string{heavy, "500"})
+			continue
+		}
+		rest = append(rest, [2]string{fmt.Sprintf("ck%02d", i), "1"})
+	}
+	add := fmt.Sprintf(`{"bucketId":%d,"entries":%s}`, id, bucketEntriesJSON(rest))
+	CallMarket(t, ct, "addToBucket", []byte(add), nil, seller, "", true, bigGas, "")
+
+	// Everything stays live, so every draw must deliver.
+	pack := fmt.Sprintf(`{"bucketId":%d,"mode":"pack","quantity":2,"maxTotalPrice":""}`, id)
+	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, first, "", true, bigGas, "")
+
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_entry_dropped"), "nothing is stale here")
+	delivered := uint64(0)
+	for i := 0; i < 36; i++ {
+		delivered += QueryNftBalance(t, ct, first, fmt.Sprintf("ck%02d", i))
+	}
+	assert.Equal(t, uint64(10), delivered, "two [5] packs deliver ten cards")
+	// 35 singles + 500 of the heavy entry, less the ten drawn.
+	AssertEventContains(t, logs, "bucket_purchase", `"unitsLeft":525`)
+
+	// The sums must still agree with the slots, which only a later draw shows.
+	_, _, logs2 := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, second, "", true, bigGas, "")
+	assert.Empty(t, FindEventsInLogs(logs2, "bucket_entry_dropped"),
+		"a drop here would mean the first purchase corrupted the table")
+	delivered2 := uint64(0)
+	for i := 0; i < 36; i++ {
+		delivered2 += QueryNftBalance(t, ct, second, fmt.Sprintf("ck%02d", i))
+	}
+	assert.Equal(t, uint64(10), delivered2, "the bucket keeps drawing correctly")
+	AssertEventContains(t, logs2, "bucket_purchase", `"unitsLeft":515`)
+}
+
+// TestBucketStaleEntryInLaterChunkCancels keeps the other half of that test:
+// the dead entry sits at slot 34 — chunk 1, not chunk 0 — so `locate` has to
+// walk the chunk sums to reach it before the cancel can fire at all.
+func TestBucketStaleEntryInLaterChunkCancels(t *testing.T) {
+	ct := SetupContractTest()
+
+	seller := ownerAddress
+	FundRc(t, ct, seller, 5_000_000)
+
+	InitFullSetup(t, ct)
+
+	buyer := "hive:chunkstalebuyer"
+
+	firstBatch := make([]string, 0, 24)
+	for i := 0; i < 24; i++ {
+		firstBatch = append(firstBatch, fmt.Sprintf("ck%02d", i))
+	}
+	secondBatch := make([]string, 0, 11)
+	for i := 24; i < 36; i++ {
+		if i == 34 {
+			continue
+		}
+		secondBatch = append(secondBatch, fmt.Sprintf("ck%02d", i))
+	}
+	const stale = "ck34"
+
+	MintNftBatch(t, ct, seller, firstBatch, 1, 1)
+	MintNftBatch(t, ct, seller, secondBatch, 1, 1)
+	MintNft(t, ct, seller, stale, 500, 500)
+	ApproveNftForMarket(t, ct, seller)
+	MintAndApproveToken(t, ct, buyer, 100000)
+
+	listed := make([][2]string, 0, 24)
+	for _, tid := range firstBatch {
+		listed = append(listed, [2]string{tid, "1"})
+	}
+	listPayload := fmt.Sprintf(
+		`{"nftContract":"%s","entries":%s,"paymentToken":"%s","pricePerDraw":"0","pricePerPack":"5000","packDraws":[5],"expirationBlock":0}`,
+		NftContractID, bucketEntriesJSON(listed), TokenID)
+	listRes, _, _ := CallMarket(t, ct, "listBucket", []byte(listPayload), nil, seller, "", true, bigGas, "")
+	id := ParseCreated(listRes).Id
+
 	rest := make([][2]string, 0, 12)
 	for i := 24; i < 36; i++ {
 		if i == 34 {
@@ -1501,56 +1592,44 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, seller, stale), "seller no longer holds it")
 
 	pack := fmt.Sprintf(`{"bucketId":%d,"mode":"pack","quantity":1,"maxTotalPrice":""}`, id)
-	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, firstBuyer, "", true, bigGas, "")
+	payBefore := QueryTokenBalance(t, ct, buyer)
+	res, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, buyer, "", true, bigGas, "")
 
-	// It was pruned rather than silently skipped, and never delivered.
+	assert.Contains(t, res.Ret, `"success":false`, "cancelled")
+	assert.Equal(t, payBefore, QueryTokenBalance(t, ct, buyer), "charged nothing")
 	AssertEventEmitted(t, logs, "bucket_entry_dropped")
-	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, firstBuyer, stale),
-		"a unit the seller no longer holds must never be delivered")
+	AssertEventEmitted(t, logs, "bucket_delisted")
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_purchase"), "no purchase happened")
 
 	delivered := uint64(0)
 	for i := 0; i < 36; i++ {
-		delivered += QueryNftBalance(t, ct, firstBuyer, fmt.Sprintf("ck%02d", i))
+		delivered += QueryNftBalance(t, ct, buyer, fmt.Sprintf("ck%02d", i))
 	}
-	assert.Equal(t, uint64(5), delivered, "a [5] pack delivers five cards")
+	assert.Equal(t, uint64(0), delivered, "a cancelled pack delivers nothing at all")
 
-	// The chunk sums must still agree with the slots after a prune in chunk 1.
-	// A wrong-chunk decrement leaves the totals plausible and the chunk sums
-	// corrupt, which only shows up on the NEXT draw.
-	_, _, logs2 := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, secondBuyer, "", true, bigGas, "")
-	assert.Empty(t, FindEventsInLogs(logs2, "bucket_entry_dropped"),
-		"nothing else was stale — a second drop means the prune corrupted the table")
-
-	delivered2 := uint64(0)
-	for i := 0; i < 36; i++ {
-		delivered2 += QueryNftBalance(t, ct, secondBuyer, fmt.Sprintf("ck%02d", i))
-	}
-	assert.Equal(t, uint64(5), delivered2, "the bucket keeps drawing correctly after the prune")
-	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, secondBuyer, stale), "still never delivered")
+	CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, buyer, "", false, bigGas, "Bucket not active")
 }
 
 // ===================================
 // Bounded pruning, and a collection that misbehaves
 // ===================================
 
-// TestBucketMaxStaleRetriesBoundsPruning proves the draw gives up rather than
-// pruning an unbounded number of stale entries.
+// TestBucketAllStaleCancelsOnTheFirstDrawCheaply replaces a test that pinned
+// the old pruning bound (MaxStaleRetries).
 //
-// The seller keeps custody, so entries CAN go stale, and pruning them is right.
-// But each prune costs a cross-contract call, so a bucket whose whole stock has
-// moved on would otherwise burn the buyer's entire budget discovering that. The
-// bound is what stops one buyer paying to clean up after the seller.
-//
-// The abort MESSAGE is what pins the bound. With 20 stale entries and a cap of
-// 12, the draw prunes 13 and gives up while units still remain — "No deliverable
-// entries left in bucket". Without the cap it would prune all 20, drive the stack
-// to zero, and abort with "Bucket stack is sold out" instead. So the message
-// distinguishes bounded from unbounded pruning, deterministically.
-func TestBucketMaxStaleRetriesBoundsPruning(t *testing.T) {
+// That bound existed because a draw used to prune stale entries and retry, and
+// each prune costs a cross-contract call — so a bucket whose whole stock had
+// moved on would burn the buyer's entire budget discovering that. Cancelling on
+// the FIRST dead entry removes the problem rather than bounding it: one
+// deliverability check, one cancel, nothing charged. The RC assertion is the
+// point — twenty dead entries cost no more to discover than one.
+func TestBucketAllStaleCancelsOnTheFirstDrawCheaply(t *testing.T) {
 	ct := SetupContractTest()
 
 	seller := ownerAddress
-	// The seller mints 20 ids, lists them and then moves every one away.
+	// The seller alone spends ~27k RC here (batch mints, a 20-entry listing),
+	// far past the 10k free tier. The buyer stays inside it, which is itself
+	// the proof that the cancel is cheap.
 	FundRc(t, ct, seller, 5_000_000)
 
 	InitFullSetup(t, ct)
@@ -1581,11 +1660,15 @@ func TestBucketMaxStaleRetriesBoundsPruning(t *testing.T) {
 
 	buyerBefore := QueryTokenBalance(t, ct, buyer)
 	buy := fmt.Sprintf(`{"bucketId":%d,"mode":"single","quantity":1,"maxTotalPrice":""}`, id)
-	CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", false, bigGas,
-		"No deliverable entries left in bucket")
+	buyRes, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(buy), nil, buyer, "", true, gas, "")
 
+	assert.Contains(t, buyRes.Ret, `"success":false`, "cancelled on the first dead entry")
 	assert.Equal(t, buyerBefore, QueryTokenBalance(t, ct, buyer),
 		"a purchase that could not be delivered costs nothing but RC")
+	// Exactly ONE deliverability check was paid for, not twenty.
+	assert.Len(t, FindEventsInLogs(logs, "bucket_entry_dropped"), 1,
+		"the first dead entry ends it — no walking the rest of the stock")
+	AssertEventEmitted(t, logs, "bucket_delisted")
 }
 
 // TestBucketHostileCollectionFailingTransferAbortsPurchase proves a refused
