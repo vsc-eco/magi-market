@@ -258,6 +258,12 @@ type TokenListingResponse struct {
 	ExpirationBlock uint64 `json:"expirationBlock"`
 	StartBlock      uint64 `json:"startBlock"`
 	FeeBps          uint64 `json:"feeBps"`
+	// Decimals is what makes pricePerUnit readable: it is the price of ONE
+	// WHOLE token, and this says how many of the token's smallest units that
+	// is. Without it a client cannot convert a buy amount into a cost.
+	// Listings created before this existed report 0, which is also exactly
+	// the scale their stored price was charged at.
+	Decimals uint64 `json:"decimals"`
 }
 
 type OfferResponse struct {

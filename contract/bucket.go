@@ -122,8 +122,21 @@ type bucketDraw struct {
 	// actually drawn are ever checked, so this stays small — the old code had to
 	// check every entry in the bucket.
 	ckStack []uint64
-	ckIdx  []uint64
-	ckLive []bool
+	ckIdx   []uint64
+	ckLive  []bool
+
+	// staleFound records that at least one DRAWN entry turned out to be
+	// undeliverable: the seller revoked the market's approval, or no longer
+	// holds the token at all. It closes the bucket (see BuyFromBucket), so a
+	// seller cannot pull the advertised rare and leave the bucket selling the
+	// old, better odds to everybody after them.
+	//
+	// A PARTIAL move does not set this. The entry is still backed by units the
+	// seller holds, it stays deliverable, and `deliverable` shrinks it to what
+	// is genuinely there — so the published odds stay true to the contents. A
+	// one-unit entry (which is what a rare is) can only ever go fully dead,
+	// so the rug-pull this guards against always lands here.
+	staleFound bool
 }
 
 func newBucketDraw(id uint64) *bucketDraw {
@@ -246,6 +259,7 @@ func (d *bucketDraw) deliverable(stack, idx, amt uint64, tokenId, nc, seller, co
 	d.ckIdx = append(d.ckIdx, idx)
 	d.ckLive = append(d.ckLive, live)
 	if !live {
+		d.staleFound = true
 		return 0, false
 	}
 	return backed, true
@@ -716,7 +730,19 @@ func BuyFromBucket(payload *string) *string {
 	// cannot see units it has already been promised.
 	table.flush()
 	soldOut := table.total == 0
-	if soldOut {
+	// A drawn entry the seller can no longer deliver closes the bucket. The
+	// published entry table is what a buyer computes their odds from, so once
+	// the seller has moved a listed token away that table is a lie, and every
+	// later buyer would be quoted odds that no longer exist. The purchase in
+	// flight still completes from the entries that ARE live — the buyer has
+	// already paid for a draw and gets one — but nobody buys into the stale
+	// table afterwards. The seller can restock and relist.
+	//
+	// This is why the close cannot be an abort: an abort reverts every state
+	// write in the call, including this one, so the bucket would stay open and
+	// the next buyer would hit exactly the same dead entry.
+	staleClosed := table.staleFound && !soldOut
+	if soldOut || table.staleFound {
 		setBucketField(p.BucketId, "act", "0")
 	}
 
@@ -773,6 +799,12 @@ func BuyFromBucket(payload *string) *string {
 	// the bucket before it sees the bucket close.
 	if soldOut {
 		emitBucketSoldOut(p.BucketId, seller)
+	} else if staleClosed {
+		// Reuses bucket_delisted rather than adding an event type: tinyjson
+		// cannot be regenerated for this package (see types_tinyjson.go), and
+		// the reason is already on the record — each dead entry emitted
+		// bucket_entry_dropped with it earlier in this same transaction.
+		emitBucketDelisted(p.BucketId, seller)
 	}
 	return jsonResponse(&SuccessResponse{Success: true})
 }

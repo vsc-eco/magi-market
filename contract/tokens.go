@@ -19,6 +19,7 @@ package main
 // ============================================================================
 
 import (
+	"math/big"
 	"strconv"
 
 	"magi_market/sdk"
@@ -56,6 +57,75 @@ func emitTokenEvent(kind, attrs string) {
 	sdk.Log(`{"type":"` + kind + `","attributes":{` + attrs + `},"tx":"` + *txID + `"}`)
 }
 
+// ---- Decimals ---------------------------------------------------------
+//
+// `pricePerUnit` means the price of ONE WHOLE token, not one of its smallest
+// units. It used to mean the latter, which made every listing unusable in
+// practice: a magi_token with 3 decimals priced at "10000" (10.000 HBD) was
+// charging 10 HBD per 0.001 token, so 10 HBD bought 0.0001 of it. Clients had
+// no way to tell, because the listing never published the token's scale.
+//
+// So the scale is resolved ONCE at list time and stored on the listing. It is
+// read straight out of the token contract's state rather than through a
+// `getInfo` call: the market already reads token state directly for balances
+// (tokenBalanceOfWithDecoder), a raw read cannot re-enter, and it costs no
+// cross-contract call.
+//
+// Snapshotting is safe because decimals are immutable: magi_token writes
+// `token_decimals` in `init` and nowhere else.
+const assetDecimalsKey = "token_decimals"
+
+// MaxAssetDecimals mirrors magi_token's own `decimals must be <= 18` guard.
+// Past that, 10^dc stops being a sane divisor and a listing could only ever
+// price at zero.
+const MaxAssetDecimals = 18
+
+// assetDecimalsOf resolves how many of a token's smallest units make one whole
+// token, and ABORTS when it cannot. Failing closed is deliberate: a token
+// whose scale the market cannot read is a token the market cannot price, and
+// guessing is what produced the bug above.
+//
+// In practice this rules out nothing that was ever sellable here — the listed
+// asset must already implement magi_token's `transferFrom` for delivery to
+// work at all (see tokenTransferFromBig), and any contract that does also
+// stores token_decimals.
+func assetDecimalsOf(tokenContract string) uint64 {
+	// HIVE and HBD are fixed 3-dp on L1 and hold no contract state.
+	if isNativeAsset(tokenContract) {
+		return 3
+	}
+	v := sdk.ContractStateGet(tokenContract, assetDecimalsKey)
+	if v == nil || *v == "" {
+		sdk.Abort("Cannot read token decimals — token not listable")
+	}
+	// tokencore.EncodeDecimals stores the value as a single raw byte.
+	d := uint64((*v)[0])
+	if d > MaxAssetDecimals {
+		sdk.Abort("Token decimals out of range")
+	}
+	return d
+}
+
+// pow10 returns 10^n as a big.Int. n is bounded by MaxAssetDecimals.
+func pow10(n uint64) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), new(big.Int).SetUint64(n), nil)
+}
+
+// tokenSaleTotal is price-per-whole-token * smallest-units / 10^decimals.
+//
+// The division truncates, so a buyer can be short-changed by at most one
+// smallest unit of the PAYMENT token on any one purchase — the standard
+// rounding every fixed-point price carries. What must never happen is a total
+// of zero, which would hand the asset over for free; `mIsZero` is checked by
+// the caller.
+func tokenSaleTotal(price, buyAmt *big.Int, decimals uint64) *big.Int {
+	total := mMul(price, buyAmt)
+	if decimals == 0 {
+		return total
+	}
+	return new(big.Int).Quo(total, pow10(decimals))
+}
+
 // doListToken validates + stores a token sale, returning the new id.
 func doListToken(caller string, p *ListTokenPayload) uint64 {
 	if p.TokenContract == "" || p.PaymentToken == "" {
@@ -79,6 +149,22 @@ func doListToken(caller string, p *ListTokenPayload) uint64 {
 	// still see fresh listings created against it.
 	assertCollectionAllowed(p.TokenContract)
 
+	// Resolved at list time, not buy time: one read instead of one per
+	// purchase, and a listing that cannot be priced is refused before it
+	// exists rather than after buyers have found it.
+	//
+	// Ordered with the other TOKEN-level checks, ahead of the seller's balance
+	// preflight: whether the market can price this token at all has nothing to
+	// do with who is listing it, and asking it here is what makes the refusal
+	// name the real problem instead of reporting a zero balance read off a
+	// contract that keeps none.
+	decimals := assetDecimalsOf(p.TokenContract)
+	// A price that cannot charge for even the whole listed amount is a typo,
+	// and it would otherwise sit there handing the asset over for nothing.
+	if mIsZero(tokenSaleTotal(price, amount, decimals)) {
+		sdk.Abort("Price is too low for this token's decimals")
+	}
+
 	// Preflight: seller must currently hold at least the listed amount.
 	// The market's allowance is enforced atomically by transferFrom at buy
 	// time (mirrors how escrowIn trusts the payment-token transferFrom).
@@ -101,6 +187,7 @@ func doListToken(caller string, p *ListTokenPayload) uint64 {
 	setTokenListingUint64(id, "exp", p.ExpirationBlock)
 	setTokenListingUint64(id, "sb", p.StartBlock)
 	setTokenListingUint64(id, "fb", feeBps)
+	setTokenListingUint64(id, "dc", decimals)
 	setNextTokenListingId(id + 1)
 
 	emitTokenEvent("token_listed",
@@ -108,7 +195,8 @@ func doListToken(caller string, p *ListTokenPayload) uint64 {
 			`,"seller":"`+caller+`","tokenContract":"`+p.TokenContract+
 			`","amount":"`+formatMoney(amount)+`","pricePerUnit":"`+formatMoney(price)+
 			`","paymentToken":"`+p.PaymentToken+
-			`","expirationBlock":`+strconv.FormatUint(p.ExpirationBlock, 10))
+			`","decimals":`+strconv.FormatUint(decimals, 10)+
+			`,"expirationBlock":`+strconv.FormatUint(p.ExpirationBlock, 10))
 	return id
 }
 
@@ -192,7 +280,15 @@ func doBuyToken(caller string, p *BuyTokenPayload) {
 	price := getTokenListingMoney(p.ListingId, "p")
 	feeBps := getTokenListingUint64(p.ListingId, "fb")
 
-	total := mMul(price, buyAmt)
+	// pricePerUnit is per WHOLE token, so scale the smallest-unit buy amount
+	// down by the token's decimals. Legacy listings created before `dc`
+	// existed read 0 and keep their old raw-unit arithmetic.
+	total := tokenSaleTotal(price, buyAmt, getTokenListingUint64(p.ListingId, "dc"))
+	// Truncation must never reach zero: that would move the asset for free.
+	// The buyer has to raise the amount to something the price can charge for.
+	if mIsZero(total) {
+		sdk.Abort("Amount too small to charge for at this price")
+	}
 
 	// CEI: decrement remaining + flip active BEFORE the external calls.
 	// Mirrors doBuy's fix — a malicious paymentToken's transferFrom
@@ -274,5 +370,6 @@ func GetTokenListing(payload *string) *string {
 		ExpirationBlock: getTokenListingUint64(p.ListingId, "exp"),
 		StartBlock:      getTokenListingUint64(p.ListingId, "sb"),
 		FeeBps:          getTokenListingUint64(p.ListingId, "fb"),
+		Decimals:        getTokenListingUint64(p.ListingId, "dc"),
 	})
 }

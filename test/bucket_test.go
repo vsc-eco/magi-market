@@ -1442,10 +1442,13 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 
 	InitFullSetup(t, ct)
 
-	// One buyer per pack: RC is per-account, and two packs over a 36-entry
-	// bucket would exhaust the free tier.
-	firstBuyer := "hive:chunkbuyer1"
-	secondBuyer := "hive:chunkbuyer2"
+	// ONE buyer taking two packs in a single call. It used to be two buyers in
+	// two calls, with the second call probing the chunk sums; a dead entry now
+	// closes the bucket (the seller moved the advertised stock away, so the
+	// published odds no longer hold), which makes a second purchase impossible.
+	// The probe moves inside the one transaction instead: draws 6-10 happen
+	// after the prune, so a wrong-chunk decrement still shows up here.
+	buyer := "hive:chunkbuyer1"
 
 	// 24 in the listing (the per-call cap) then 12 more, so the bucket spans
 	// two chunks of 32 slots.
@@ -1467,8 +1470,9 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 	// Dominant weight, so a draw almost certainly lands on it.
 	MintNft(t, ct, seller, stale, 500, 500)
 	ApproveNftForMarket(t, ct, seller)
-	MintAndApproveToken(t, ct, firstBuyer, 100000)
-	MintAndApproveToken(t, ct, secondBuyer, 100000)
+	MintAndApproveToken(t, ct, buyer, 100000)
+	// Ten draws over a 36-entry bucket is well past the 10k free tier.
+	FundRc(t, ct, buyer, 5_000_000)
 
 	listed := make([][2]string, 0, 24)
 	for _, tid := range firstBatch {
@@ -1500,33 +1504,37 @@ func TestBucketPrunesStaleEntryInLaterChunk(t *testing.T) {
 	CallNft(t, ct, "safeTransferFrom", []byte(away), nil, seller, true, gas, "")
 	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, seller, stale), "seller no longer holds it")
 
-	pack := fmt.Sprintf(`{"bucketId":%d,"mode":"pack","quantity":1,"maxTotalPrice":""}`, id)
-	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, firstBuyer, "", true, bigGas, "")
+	// Two packs of five in ONE transaction: the draws after the prune are the
+	// chunk-sum probe. A wrong-chunk decrement leaves the grand total plausible
+	// and the chunk sums corrupt, which only shows up on a LATER draw — either
+	// as an "entry table is inconsistent" abort or as a short delivery.
+	pack := fmt.Sprintf(`{"bucketId":%d,"mode":"pack","quantity":2,"maxTotalPrice":""}`, id)
+	_, _, logs := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, buyer, "", true, bigGas, "")
 
 	// It was pruned rather than silently skipped, and never delivered.
 	AssertEventEmitted(t, logs, "bucket_entry_dropped")
-	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, firstBuyer, stale),
+	assert.Len(t, FindEventsInLogs(logs, "bucket_entry_dropped"), 1,
+		"only ck34 was stale — a second drop means the prune corrupted the table")
+	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, buyer, stale),
 		"a unit the seller no longer holds must never be delivered")
 
 	delivered := uint64(0)
 	for i := 0; i < 36; i++ {
-		delivered += QueryNftBalance(t, ct, firstBuyer, fmt.Sprintf("ck%02d", i))
+		delivered += QueryNftBalance(t, ct, buyer, fmt.Sprintf("ck%02d", i))
 	}
-	assert.Equal(t, uint64(5), delivered, "a [5] pack delivers five cards")
+	assert.Equal(t, uint64(10), delivered,
+		"two [5] packs deliver ten cards, five of them drawn after the prune")
 
-	// The chunk sums must still agree with the slots after a prune in chunk 1.
-	// A wrong-chunk decrement leaves the totals plausible and the chunk sums
-	// corrupt, which only shows up on the NEXT draw.
-	_, _, logs2 := CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, secondBuyer, "", true, bigGas, "")
-	assert.Empty(t, FindEventsInLogs(logs2, "bucket_entry_dropped"),
-		"nothing else was stale — a second drop means the prune corrupted the table")
-
-	delivered2 := uint64(0)
-	for i := 0; i < 36; i++ {
-		delivered2 += QueryNftBalance(t, ct, secondBuyer, fmt.Sprintf("ck%02d", i))
-	}
-	assert.Equal(t, uint64(5), delivered2, "the bucket keeps drawing correctly after the prune")
-	assert.Equal(t, uint64(0), QueryNftBalance(t, ct, secondBuyer, stale), "still never delivered")
+	// And the bucket is now closed, because the seller moved listed stock away:
+	// there is no read entrypoint for a bucket, so the next purchase is the
+	// probe. Units DO remain, so "Bucket not active" can only come from the
+	// dead-entry close, not from a sell-out.
+	AssertEventContains(t, logs, "bucket_purchase", `"unitsLeft":25`)
+	assert.Empty(t, FindEventsInLogs(logs, "bucket_sold_out"), "not sold out")
+	AssertEventEmitted(t, logs, "bucket_delisted")
+	MintAndApproveToken(t, ct, "hive:chunkbuyer2", 100000)
+	CallMarket(t, ct, "buyFromBucket", []byte(pack), nil, "hive:chunkbuyer2", "", false, bigGas,
+		"Bucket not active")
 }
 
 // ===================================
