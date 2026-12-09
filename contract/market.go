@@ -18,11 +18,10 @@ func Init(payload *string) *string {
 	}
 
 	owner := sdk.GetEnvKey("contract.owner")
-	caller := sdk.GetEnvKey("msg.caller")
-	if caller == nil {
-		sdk.Abort("Caller required")
-	}
-	if *caller != *owner {
+	// init read msg.caller inline, bypassing getCaller, so a posting-only call
+	// could initialize a fresh deployment as its owner.
+	caller := sdk.RequireActiveCaller()
+	if caller != *owner {
 		sdk.Abort("Only contract owner can initialize")
 	}
 
@@ -46,7 +45,7 @@ func Init(payload *string) *string {
 	assertValidAccount(p.FeeRecipient)
 
 	sdk.StateSetObject("isInit", "1")
-	sdk.StateSetObject("owner", *caller)
+	sdk.StateSetObject("owner", caller)
 	sdk.StateSetObject("paused", "0")
 	setUint64State("fee_bps", p.FeeBps)
 	setStringState("fee_rcpt", p.FeeRecipient)
@@ -70,7 +69,7 @@ func Init(payload *string) *string {
 	setPaymentTokenAllowed(nativeAssetHive, true)
 	setPaymentTokenAllowed(nativeAssetHbd, true)
 
-	emitInit(*caller, p.FeeBps, p.FeeRecipient)
+	emitInit(caller, p.FeeBps, p.FeeRecipient)
 	return jsonResponse(&SuccessResponse{Success: true})
 }
 
